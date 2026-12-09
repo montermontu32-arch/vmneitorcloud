@@ -1,0 +1,92 @@
+name: rdp
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutos"
+        required: false
+        default: "350"
+      gpu:
+        description: "GPU"
+        type: boolean
+        default: false
+concurrency:
+  group: rdp
+  cancel-in-progress: false
+jobs:
+  win:
+    runs-on: ${{ inputs.gpu && 'windows-2022-gpu-4core' || 'windows-latest' }}
+    timeout-minutes: 360
+    steps:
+      - name: Preparar
+        shell: pwsh
+        run: |
+          if (-not (Get-LocalUser -Name fran -ErrorAction SilentlyContinue)) {
+            $p = ConvertTo-SecureString "apixelE2" -AsPlainText -Force
+            New-LocalUser -Name fran -Password $p -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group Administrators -Member fran -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member fran -ErrorAction SilentlyContinue
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 0
+          Enable-NetFirewallRule -Group "@FirewallAPI.dll,-28752"
+          Set-Service TermService -StartupType Automatic
+          Restart-Service TermService -Force
+          Set-TimeZone -Id "America/Argentina/Buenos_Aires"
+
+      - name: Disfrazar
+        shell: pwsh
+        run: |
+          $n = 'DESKTOP-7K2QX'
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name ComputerName -Value $n
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name Hostname -Value $n
+          Get-ChildItem Env: | Where-Object Name -like "RUNNER_*" |
+            ForEach-Object { [Environment]::SetEnvironmentVariable($_.Name,$null,"Machine") }
+          $p = [Environment]::GetEnvironmentVariable('Path','Machine') -split ';' |
+               Where-Object { $_ -notmatch 'actions-runner|hostedtoolcache' }
+          [Environment]::SetEnvironmentVariable('Path', ($p -join ';'), 'Machine')
+
+      - name: GPU
+        shell: pwsh
+        run: |
+          $vc = (Get-CimInstance Win32_VideoController).Name -join ", "
+          Write-Host "GPU: $vc"
+
+      - name: Tailscale
+        shell: pwsh
+        env: { TS_AUTHKEY: "${{ secrets.TS_AUTHKEY }}" }
+        run: |
+          $msi = "$env:RUNNER_TEMP\ts.msi"
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i","`"$msi`"","/qn","TS_UNATTENDEDMODE=always" -Wait
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey $env:TS_AUTHKEY --hostname winbox --unattended --accept-routes
+          & $ts ip -4
+
+      - name: Vivo
+        shell: pwsh
+        env: { GH_PAT: "${{ secrets.GH_PAT }}" }
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $n = (& $ts status --json | ConvertFrom-Json).Self.DNSName
+          Write-Host "::notice::CONECTAR: $n - fran / apixelE2"
+          $end = (Get-Date).AddMinutes([int]"${{ inputs.minutes }}")
+          $re = $false
+          while ((Get-Date) -lt $end) {
+            Start-Sleep 60
+            if (-not $re -and ((Get-Date) - $end).TotalMinutes -gt -20) {
+              $re = $true
+              try {
+                Invoke-RestMethod -Method Post `
+                  -Uri "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/dispatches" `
+                  -Headers @{ Authorization = "Bearer $env:GH_PAT"; Accept = "application/vnd.github+json" } `
+                  -Body (@{ ref = "main" } | ConvertTo-Json)
+              } catch {}
+            }
+          }
+
+      - name: Bajar
+        if: always()
+        shell: pwsh
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout
